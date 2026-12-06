@@ -5,6 +5,9 @@
 //         completed=完成，error/terminated=中断，**active=会话存活但无任务在跑 → 无光环**。
 //         实测背景定时任务会话跑完后落的是 active 而非 completed，若按"非完成即进行中"
 //         兜底会永久蓝，见 2026-12-01）
+//         采样口径见 queryWb：只认 transport='local'、未删除含 deleted_at<0、按
+//         COALESCE(last_activity_at, created_at) 排序、**任一进行中优先**（不能只取最新一行，
+//         常驻 active 的背景会话会盖掉真正在跑的那条）
 //   ZCode ~/.zcode/v2/tasks-index.sqlite  tasks.task_status    （仅落定态 completed/error，
 //         运行中不写行 → 进行中由 cli db 精确运行标记判定，见 zcodeHasActiveSession）
 //   Codex ~/.codex/sessions/**/*.jsonl                         task_started/task_complete/
@@ -109,15 +112,59 @@ enum AgentTaskStatusStore {
     }
 
     private static func poll() {
-        latestWb = queryLatest(path: wbDbPath,
-                                sql: "SELECT status, updated_at FROM sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1",
-                                map: mapWorkbuddy)
+        latestWb = queryWb()
         latestZcode = queryZcode()
         latestCodex = queryCodex()
         let nowVisible = (visible(latestWb), visible(latestZcode), visible(latestCodex))
         guard nowVisible != lastNotified else { return }
         lastNotified = nowVisible
         DispatchQueue.main.async { [onChange] in onChange?() }
+    }
+
+    /// WB 采样扫描的会话条数：本机常驻 active 的背景会话约 21 条，窗口要盖住它们才能
+    /// 看到后面真正在跑 / 刚落定的那条（5 分钟过期在 visible() 里做，这里只管取样范围）
+    private static let wbScanLimit = 50
+
+    /// WB 采样：**任一进行中优先，其次最近落定态**（与 queryCodex 的 `running ?? settled` 同口径）。
+    ///
+    /// 2026-12-06 修正四处偏差（原为单行 `WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1`）：
+    /// ① 未删除口径 —— 客户端是 `(deleted_at IS NULL OR deleted_at < 0)`，cloud 会话用 -1，原写法整块漏；
+    /// ② transport —— 客户端只把 `transport='local'` 算可见会话，cloud 镜像不该污染光环；
+    /// ③ 排序 —— 客户端按 `COALESCE(last_activity_at, created_at)`，本机 417 条里 282 条与 updated_at 不一致；
+    /// ④ **单行 LIMIT 1 是真缺陷** —— 常驻 active 的背景定时任务会话 updated_at 一直最新，
+    ///    永远霸占第一行把进行中/刚落定的会话盖掉，光环该亮不亮。
+    /// 状态值集不写进 SQL（客户端会加新值），映射仍交给 mapWorkbuddy。
+    private static func queryWb() -> AgentTaskStatus? {
+        let sql = """
+            SELECT status, updated_at FROM sessions
+            WHERE (deleted_at IS NULL OR deleted_at < 0)
+              AND transport = 'local'
+            ORDER BY COALESCE(last_activity_at, created_at) DESC
+            LIMIT \(wbScanLimit)
+            """
+        for immutable in [false, true] {
+            guard let db = openReadOnly(path: wbDbPath, immutable: immutable) else { continue }
+            defer { sqlite3_close(db) }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
+            defer { sqlite3_finalize(stmt) }
+            var running: AgentTaskStatus?
+            var settled: AgentTaskStatus?
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let raw = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }),
+                      let state = mapWorkbuddy(raw) else { continue }   // active/idle = 空闲，跳过
+                let sample = AgentTaskStatus(
+                    state: state,
+                    updatedAt: TimeInterval(sqlite3_column_int64(stmt, 1)) / 1000)
+                if state == .running {
+                    if running == nil { running = sample }   // 已按活动时序降序，首条即最新
+                } else if settled == nil {
+                    settled = sample
+                }
+            }
+            if running != nil || settled != nil { return running ?? settled }
+        }
+        return nil
     }
 
     // MARK: - 状态映射

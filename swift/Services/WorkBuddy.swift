@@ -109,7 +109,7 @@ enum WorkBuddyService {
         //    前提：**切号必须走 iBalance**；在 WB 桌面端里手动切号只改 auth 不搬会话，
         //    而且搬走的会话在原账号就看不到了 —— 那是 10-20「338 条历史丢失」的根因。
         let share = WbShareSync.perform(targetUid: account.uid, nicknameByUid: [:])
-        Logger.log(.switchAccount, "[wb-share] on-switch: uid=\(account.uid) moved=\(share.movedSessions) memorySynced=\(share.memorySynced) err=\(share.error ?? "none")")
+        Logger.log(.switchAccount, "[wb-share] on-switch: uid=\(account.uid) movedSessions=\(share.movedSessions) movedSpaces=\(share.movedSpaces) movedAutomations=\(share.movedAutomations) movedModelSwitches=\(share.movedModelSwitches) memorySynced=\(share.memorySynced) err=\(share.error ?? "none")")
         // 4. 重启 WorkBuddy Desktop
         restartWorkBuddy()
         Logger.log(.switchAccount, "[iBalance] switchAccount done, total \(ProcessUtil.ms(since: t0))ms")
