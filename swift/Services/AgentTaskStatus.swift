@@ -1,8 +1,10 @@
 // AgentTaskStatus.swift — WorkBuddy / ZCode / Codex 任务状态读取
 // 数据源（均为本机明文 SQLite，WAL 库：先只读直开拿 -wal 增量，失败再 immutable 直读主文件，
 // 与 WbTokens.sessionProjects 同一打开链）：
-//   WB    ~/.workbuddy/workbuddy.db       sessions.status      （planning=进行中，
-//         completed=完成，error/terminated=中断）
+//   WB    ~/.workbuddy/workbuddy.db       sessions.status      （working/planning=进行中，
+//         completed=完成，error/terminated=中断，**active=会话存活但无任务在跑 → 无光环**。
+//         实测背景定时任务会话跑完后落的是 active 而非 completed，若按"非完成即进行中"
+//         兜底会永久蓝，见 2026-12-01）
 //   ZCode ~/.zcode/v2/tasks-index.sqlite  tasks.task_status    （仅落定态 completed/error，
 //         运行中不写行 → 进行中由 cli db 精确运行标记判定，见 zcodeHasActiveSession）
 //   Codex ~/.codex/sessions/**/*.jsonl                         task_started/task_complete/
@@ -120,10 +122,19 @@ enum AgentTaskStatusStore {
 
     // MARK: - 状态映射
 
-    /// WB sessions.status：planning=进行中；completed=完成；error/terminated=中断；
-    /// 未知值按进行中兜底（该表状态集合以进行中语义为主）
-    private static func mapWorkbuddy(_ raw: String) -> AgentTaskState {
+    /// WB sessions.status 取值集合（实测）：working / planning / active / completed /
+    /// terminated / error。WB 前端把 working,planning,running,connecting 归为
+    /// "working family"，active 只表示「会话连接存活」：
+    ///   working/planning → 进行中
+    ///   active            → 空闲（返回 nil，无光环）—— 背景定时任务会话跑完落 active，
+    ///                       绝不能按默认分支当进行中，否则光环永久蓝
+    ///   completed        → 完成
+    ///   error/terminated → 中断
+    ///   未知值           → 进行中兜底（该表新状态多为进行中语义）
+    private static func mapWorkbuddy(_ raw: String) -> AgentTaskState? {
         switch raw {
+        case "working", "planning", "running", "connecting": return .running
+        case "active", "idle": return nil
         case "completed": return .completed
         case "error", "terminated", "cancelled", "failed": return .interrupted
         default: return .running
@@ -133,7 +144,7 @@ enum AgentTaskStatusStore {
     /// ZCode tasks.task_status：completed=完成；error=中断；其余（运行中等）=进行中。
     /// 实测该列只写落定值（completed/error，运行中不写行），default 分支实际不触发，
     /// 进行中判定在 zcodeHasActiveSession 由库内运行标记承担
-    private static func mapZcode(_ raw: String) -> AgentTaskState {
+    private static func mapZcode(_ raw: String) -> AgentTaskState? {
         switch raw {
         case "completed": return .completed
         case "error", "cancelled", "failed": return .interrupted
@@ -302,9 +313,9 @@ enum AgentTaskStatusStore {
     }
 
     /// 打开库读首行（状态文本 + updated_at 毫秒）；先 ro 后 immutable 各试一次
-    ///（库缺失/两次都失败/无行返回 nil）
+    ///（库缺失/两次都失败/无行/映射判定为空闲 返回 nil）
     private static func queryLatest(path: String, sql: String,
-                                     map: (String) -> AgentTaskState) -> AgentTaskStatus? {
+                                     map: (String) -> AgentTaskState?) -> AgentTaskStatus? {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
         if let s = queryLatestOnce(path: path, sql: sql, map: map, immutable: false) { return s }
         return queryLatestOnce(path: path, sql: sql, map: map, immutable: true)
@@ -312,7 +323,7 @@ enum AgentTaskStatusStore {
 
     /// 单次「打开 + 查询」尝试；任一失败返回 nil（供外层回落 immutable）
     private static func queryLatestOnce(path: String, sql: String,
-                                         map: (String) -> AgentTaskState,
+                                         map: (String) -> AgentTaskState?,
                                          immutable: Bool) -> AgentTaskStatus? {
         guard let db = openReadOnly(path: path, immutable: immutable) else { return nil }
         defer { sqlite3_close(db) }
@@ -320,8 +331,9 @@ enum AgentTaskStatusStore {
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW,
-              let raw = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }) else { return nil }
+              let raw = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }),
+              let state = map(raw) else { return nil }
         let ms = sqlite3_column_int64(stmt, 1)
-        return AgentTaskStatus(state: map(raw), updatedAt: TimeInterval(ms) / 1000)
+        return AgentTaskStatus(state: state, updatedAt: TimeInterval(ms) / 1000)
     }
 }
