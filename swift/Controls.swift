@@ -320,7 +320,8 @@ final class ChipStyle {
     }
 
     /// 配色档：背景 = cardForeground（深色外观 浅灰 / 浅色外观 深灰，不透明），
-    /// 前景恒反向（深色外观深字 / 浅色外观浅字）；hover 背景降不透明度（0.85）保留反馈差
+    /// 前景恒反向（深色外观深字 / 浅色外观浅字）；hover 背景降不透明度保留反馈差。
+    /// 2026-12-06 用户要求 hover 背景再浅一档：0.85 → 0.75
     static let bgDefault = NSColor(name: nil) { appearance in
         appearance.isDark
             ? NSColor(calibratedRed: 0xEB / 255.0, green: 0xEB / 255.0, blue: 0xEB / 255.0, alpha: 1)
@@ -328,8 +329,8 @@ final class ChipStyle {
     }
     static let bgHover = NSColor(name: nil) { appearance in
         appearance.isDark
-            ? NSColor(calibratedRed: 0xEB / 255.0, green: 0xEB / 255.0, blue: 0xEB / 255.0, alpha: 0.85)
-            : NSColor(calibratedWhite: 0.13, alpha: 0.85)
+            ? NSColor(calibratedRed: 0xEB / 255.0, green: 0xEB / 255.0, blue: 0xEB / 255.0, alpha: 0.75)
+            : NSColor(calibratedWhite: 0.13, alpha: 0.75)
     }
     static let fgMain = NSColor(name: nil) { appearance in
         appearance.isDark
@@ -361,8 +362,8 @@ final class SubAccountIconView: NSImageView {
 
 /// Agent 卡其余账号切换项（icon+积分）：处于主卡 HoverCard 内部、整卡 hitTest 被卡片
 /// 接管，点击由卡片 mouseDown 命中路由转交 onClick；光标 pointingHand 提示可点击。
-/// 按钮样式（用户定稿，浅色主题反转）：深色外观 白@80% 背景 + 深色前景；
-/// 浅色外观 黑@80% 背景 + 浅色前景；hover 背景再上一档（92%）。
+/// 配色档统一在 `ChipStyle`（深色外观浅灰 / 浅色外观深灰背景 + 反向前景，hover 降不透明度），
+/// 与 RollingNumberView 的当前账号积分 chip 共用同一套数值。
 final class SubAccountItemView: NSStackView {
     /// 点击切换账号回调（nil = 不可点）
     var onClick: (() -> Void)?
@@ -1459,6 +1460,9 @@ class HoverCard: NSView, PanelScrollHoverSync {
     var onDragEnded: (() -> Void)?
     /// hover 状态回调：true=进入，false=离开（如「悬停显示昵称」）
     var onHover: ((Bool) -> Void)?
+    /// hover 的**附加**回调（与 `onHover` 同 tick 触发、互不覆盖）：
+    /// 给「整卡 hover 弹外部浮窗」这类第三类消费方用，避免抢走 `onHover` / `onHoverConfirmed`。
+    var onHoverTip: ((Bool) -> Void)?
     /// hover 确认时长（Agent 卡 Token 板块切换用）：设置后进入卡片按常规亮起 hover
     /// 材质，驻留满时长触发 onHoverConfirmed；提前真实离开取消并复位。几何变化补发的
     /// exit（事件位置仍在卡内）与补发 enter（isMouseInside 未清）均不重置计时，
@@ -1540,6 +1544,7 @@ class HoverCard: NSView, PanelScrollHoverSync {
         if isDragHoverLocked { return }
         syncHoverMaterial(false)
         onHover?(false)
+        onHoverTip?(false)
     }
 
     // MARK: - 面板滚动 hover 同步
@@ -1571,6 +1576,7 @@ class HoverCard: NSView, PanelScrollHoverSync {
         // 拖拽已把材质收起（hideNow），归位按「首次出现」落位；animated=false 时直接显示
         syncHoverMaterial(showing, immediate: !animated)
         onHover?(showing)
+        onHoverTip?(showing)
     }
 
     override init(frame frameRect: NSRect) {
@@ -1616,6 +1622,7 @@ class HoverCard: NSView, PanelScrollHoverSync {
         guard !isDragHoverLocked else { return }
         syncHoverMaterial(false)
         onHover?(false)
+        onHoverTip?(false)
     }
 
     /// 可排序卡片不把事件命中交给内部 label、图标等子视图，确保整张卡片都能开始拖拽。
@@ -1689,6 +1696,7 @@ class HoverCard: NSView, PanelScrollHoverSync {
             syncHoverMaterial(true)
         }
         onHover?(true)
+        onHoverTip?(true)
     }
 
     override func mouseExited(with event: NSEvent) {

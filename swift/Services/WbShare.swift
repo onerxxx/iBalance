@@ -65,10 +65,15 @@ enum WbShareSync {
         var movedSpaces = 0
         var movedAutomations = 0
         var movedModelSwitches = 0
+        /// 搬移后清掉的孤儿 space_id 引用（会话在、空间归别的账号/已删 → 客户端 JOIN 过滤后对话不可见）
+        var orphanSpacesCleared = 0
+        /// 搬移后仍归属其他账号的未删除会话数（并发写入才会 > 0，> 0 即报错）
+        var remainingOtherUidSessions = 0
         var memorySynced = 0
         var personaBackedUp = 0
         var memoryBaseNickname: String?
         var backupPath: String?
+        /// 非 nil = 本次**没有**完成搬移（不是「本来就没有」）：调用方必须据此提示并允许重试
         var error: String?
     }
 
@@ -221,7 +226,57 @@ enum WbShareSync {
 
     // MARK: 执行（调用前必须已杀 WorkBuddy）
 
+    /// 只读统计：未删除、`transport='local'`、归属**不是** uid 的会话数。
+    /// 用来检测「在 WorkBuddy 客户端里切号」——那种切号只换 auth、不搬 sessions.user_id，
+    /// 新账号的列表里就看不到这些对话。返回 0 = 一致或读取失败。
+    static func countAliveForeign(uid: String) -> Int {
+        guard let db = openDb(flags: SQLITE_OPEN_READONLY) else { return 0 }
+        defer { sqlite3_close(db) }
+        let localOnly = hasColumn(db: db, table: "sessions", column: "transport") ? " AND transport = 'local'" : ""
+        return max(0, countOtherAlive(db: db, table: "sessions", targetUid: uid, extra: localOnly))
+    }
+
+    /// 表是否有某列（5.x 各版本 schema 增列节奏不同，缺列必须整段跳过而不是让 SQL 报错）
+    private static func hasColumn(db: OpaquePointer, table: String, column: String) -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('\(table)') WHERE name = ?1",
+                                 -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, column, -1, SQLITE_TRANSIENT)
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
+    /// `PRAGMA data_version`：**只反映其他连接**对库的修改（同连接自己的写入不涨）。
+    /// 事务前后对比即可判断「切号期间 WorkBuddy（或其子进程）是否又写了库」——
+    /// 与 cockpit-tools `remap_with_sqlite_snapshot` 的校验同口径。
+    private static func dataVersion(_ db: OpaquePointer) -> Int64 {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA data_version", -1, &stmt, nil) == SQLITE_OK else { return -1 }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return -1 }
+        return sqlite3_column_int64(stmt, 0)
+    }
+
+    /// 搬移后复核：未删除且仍属其他账号的会话数（0 = 全部落到目标账号）
+    private static func countOtherAlive(db: OpaquePointer, table: String, targetUid: String,
+                                        ownerColumn: String = defaultOwnerColumn,
+                                        extra: String) -> Int {
+        let sql = "SELECT count(*) FROM \(table) WHERE \(ownerColumn) != ?1 AND \(aliveSQL)\(extra)"
+        var stmt: OpaquePointer?
+        guard prepare(db: db, sql: sql, stmt: &stmt, table: table) else { return -1 }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, targetUid, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return -1 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    private static func rollbackTxn(_ db: OpaquePointer) {
+        sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+    }
+
     /// 转移全部未删除会话归属到 targetUid，并把最新记忆广播到所有账号文件。
+    /// ⚠️ 任何一步没做成都会写 `report.error` 并**不继续**——历史上这里是静默跳过，
+    ///    表现为「切号成功、对话没同步」（2026-12-14 修）。
     static func perform(targetUid: String, nicknameByUid: [String: String]) -> Report {
         var report = Report()
         guard let db = openDb(flags: SQLITE_OPEN_READWRITE) else {
@@ -230,8 +285,16 @@ enum WbShareSync {
         }
         defer { sqlite3_close(db) }
 
+        // 官方 5.x 的会话列表按 `JOIN spaces sp ON sp.id = s.space_id AND sp.user_id = s.user_id`
+        // 过滤，且按 transport 分派（cloud 行是服务端缓存，归属由服务端决定）：
+        //   · 只搬 `transport = 'local'`，搬 cloud 行既无效又会让本地与服务端身份打架；
+        //   · 缺 transport 列的老库不加这个条件（整表都是本地会话）。
+        let localOnly = hasColumn(db: db, table: "sessions", column: "transport")
+            ? " AND transport = 'local'" : ""
+
         // 1. 导出 (id, 旧归属) 备份 → 回滚依据（写 iBalance 自己的目录，不污染 ~/.workbuddy）
-        let rows = collectIds(db: db, table: "sessions", targetUid: targetUid)
+        let rows = collectIds(db: db, table: "sessions", targetUid: targetUid,
+                              filter: aliveSQL + localOnly)
         let spaceRows = collectIds(db: db, table: "spaces", targetUid: targetUid)
         let automationRows = collectIds(db: db, table: "automations", targetUid: targetUid,
                                         ownerColumn: "owner_user_id")
@@ -263,16 +326,61 @@ enum WbShareSync {
         //       ⇒ 切号后定时任务整块消失（与 spaces 同型）。`owner_status` 不参与过滤，不用动。
         //    ⚠️ session_model_switch_events：读历史要 `session_id = ? AND user_id = ?` 双匹配
         //       ⇒ 会话搬走了它不搬，续聊时模型切换记录读不到。
-        if sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK {
-            report.movedSessions = moveUserId(db: db, table: "sessions", targetUid: targetUid)
-            report.movedSpaces = moveUserId(db: db, table: "spaces", targetUid: targetUid)
-            report.movedAutomations = moveUserId(db: db, table: "automations", targetUid: targetUid,
-                                                 ownerColumn: "owner_user_id")
-            report.movedModelSwitches = moveUserId(db: db, table: "session_model_switch_events",
-                                                   targetUid: targetUid, filter: noAliveFilter)
-            sqlite3_exec(db, "COMMIT", nil, nil, nil)
+        let v0 = dataVersion(db)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            let msg = sqlite3_errmsg(db).map { String(cString: $0) } ?? "unknown"
+            report.error = "无法获取会话库写锁（\(msg)），WorkBuddy 可能仍在写入，本次未搬移会话"
+            Logger.log(.switchAccount, "[wb-share] BEGIN IMMEDIATE FAILED: \(msg)")
+            return report
         }
-        Logger.log(.switchAccount, "[wb-share] moved: sessions=\(report.movedSessions) spaces=\(report.movedSpaces) automations=\(report.movedAutomations) modelSwitches=\(report.movedModelSwitches) → uid=\(targetUid)")
+        guard dataVersion(db) == v0 else {
+            rollbackTxn(db)
+            report.error = "会话库在切号期间被 WorkBuddy 写入（data_version 变化），本次未搬移会话，请重试"
+            Logger.log(.switchAccount, "[wb-share] aborted: data_version changed \(v0) → \(dataVersion(db))")
+            return report
+        }
+        report.movedSessions = moveUserId(db: db, table: "sessions", targetUid: targetUid,
+                                          filter: aliveSQL + localOnly)
+        report.movedSpaces = moveUserId(db: db, table: "spaces", targetUid: targetUid)
+        report.movedAutomations = moveUserId(db: db, table: "automations", targetUid: targetUid,
+                                             ownerColumn: "owner_user_id")
+        report.movedModelSwitches = moveUserId(db: db, table: "session_model_switch_events",
+                                               targetUid: targetUid, filter: noAliveFilter)
+        // 孤儿 space_id：会话已搬、space 仍属别的账号或被删 → 客户端 JOIN 过滤后「空间在、对话没了」。
+        // 只清刚搬来这批，置 NULL 按「未归组会话」显示；`'-1'` 是官方的「无空间」哨兵值，保留。
+        if hasColumn(db: db, table: "sessions", column: "space_id") {
+            var upd: OpaquePointer?
+            let sql = """
+                UPDATE sessions SET space_id = NULL
+                WHERE user_id = ?1 AND \(aliveSQL)\(localOnly)
+                  AND space_id IS NOT NULL AND space_id != '-1'
+                  AND NOT EXISTS (SELECT 1 FROM spaces sp WHERE sp.id = sessions.space_id AND sp.user_id = ?1)
+                """
+            if sqlite3_prepare_v2(db, sql, -1, &upd, nil) == SQLITE_OK {
+                sqlite3_bind_text(upd, 1, targetUid, -1, SQLITE_TRANSIENT)
+                if sqlite3_step(upd) == SQLITE_DONE { report.orphanSpacesCleared = Int(sqlite3_changes(db)) }
+                sqlite3_finalize(upd)
+            } else {
+                Logger.log(.switchAccount, "[wb-share] orphan space cleanup prepare FAILED: \(sqlite3_errmsg(db).map { String(cString: $0) } ?? "")")
+            }
+        }
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            let msg = sqlite3_errmsg(db).map { String(cString: $0) } ?? "unknown"
+            rollbackTxn(db)
+            report.error = "提交会话库事务失败（\(msg)），本次未搬移会话"
+            Logger.log(.switchAccount, "[wb-share] COMMIT FAILED: \(msg)")
+            return report
+        }
+        Logger.log(.switchAccount, "[wb-share] moved: sessions=\(report.movedSessions) spaces=\(report.movedSpaces) automations=\(report.movedAutomations) modelSwitches=\(report.movedModelSwitches) orphanSpaces=\(report.orphanSpacesCleared) → uid=\(targetUid)")
+
+        // 2.5 复核：搬完仍有别人的未删除会话 = 期间被并发写入（或被客户端回写），必须报错
+        report.remainingOtherUidSessions = countOtherAlive(db: db, table: "sessions",
+                                                          targetUid: targetUid, extra: localOnly)
+        if report.remainingOtherUidSessions > 0 {
+            report.error = "搬移后仍有 \(report.remainingOtherUidSessions) 条会话归属其他账号（会话库被并发写入），请重试"
+            Logger.log(.switchAccount, "[wb-share] verify FAILED: \(report.remainingOtherUidSessions) sessions still foreign")
+            return report
+        }
 
         // 3. 记忆广播：mtime 最新为基准，写入其余账号文件（原文件备份 .pre-share，保留首次）
         var memFiles = accountMemoryFiles()
@@ -528,5 +636,85 @@ extension AppDelegate {
             done.addButton("好")
             _ = done.present()
         }
+    }
+
+    // MARK: - 工作区重绑（目录改名/移动后的会话历史）
+
+    /// 重绑工作区：把旧路径编码目录下的会话历史复制到新路径编码目录，并更新 `sessions.cwd`。
+    /// 对齐 cockpit `workbuddy_workspace_rebind.rs`（changelog #2426）：
+    /// 官方按 `projects/<cwd编码>/<sessionId>.jsonl` 存正文、`sessions.cwd` 做索引，
+    /// 目录一改名两者都对不上 ⇒ 列表里整个项目的对话消失，重启也不会自愈。
+    /// 入口：状态栏菜单「重绑 WorkBuddy 工作区…」。
+    @objc func onRebindWbWorkspace() {
+        keepPanelAliveDuring {
+            guard let old = promptWorkspacePath(title: "重绑 WorkBuddy 工作区",
+                                                info: "旧的工作区目录（会话历史现在记在这个路径下）：",
+                                                prefill: "") else { return }
+            let count = WbWorkspaceRebind.sessionCount(oldCwd: old)
+            guard count > 0 else {
+                let warn = DialogShell()
+                warn.addIcon(makeWbBrandIcon())
+                warn.addTitle("没有需要重绑的会话")
+                warn.addInfo("「\(old)」下没有未删除的 WorkBuddy 会话（`sessions.cwd` 没有等于它的行）。\n路径要与 WorkBuddy 记的一致，建议从会话标题右键或项目里复制。")
+                warn.addButton("好")
+                _ = warn.present()
+                return
+            }
+            guard let new = promptWorkspacePath(title: "重绑 WorkBuddy 工作区",
+                                                info: "「\(old)」下共 \(count) 条会话。\n新的工作区目录（历史要迁到的路径）：",
+                                                prefill: old), new != old else { return }
+
+            let shell = DialogShell()
+            shell.addIcon(makeWbBrandIcon())
+            shell.addTitle("重绑工作区")
+            shell.addInfo("把 \(count) 条会话的历史文件从\n「\(old)」\n复制到\n「\(new)」，并更新 WorkBuddy 会话索引。\n\n原文件保留（可回滚）；目标已存在且内容不同会停止、不覆盖。执行时会退出并重启 WorkBuddy。")
+            let idxOK = shell.addButton("执行重绑")
+            _ = shell.addButton("取消")
+            guard shell.present() == idxOK else { return }
+
+            let wasRunning = !ProcessUtil.mainPids(bundleId: "com.tencent.workbuddy.mac").isEmpty
+            let done = DialogShell()
+            done.addIcon(makeWbBrandIcon())
+            done.addTitle("重绑工作区")
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard WorkBuddyService.stopForMaintenance() else {
+                    DispatchQueue.main.async {
+                        done.addInfo("WorkBuddy 没能完全退出（仍有进程存活），本次未改动任何文件与会话索引。")
+                        done.addButton("好")
+                        _ = done.present()
+                    }
+                    return
+                }
+                let report = WbWorkspaceRebind.perform(oldCwd: old, newCwd: new)
+                if wasRunning { WorkBuddyService.restartWorkBuddy() }
+                DispatchQueue.main.async {
+                    if let err = report.error {
+                        done.addInfo("重绑失败：\(err)\n\n已完成的部分是**复制**，原历史未删；会话索引 \(report.sessions) 条未全部更新。")
+                    } else if report.sessions == 0 {
+                        done.addInfo("没有需要重绑的会话。")
+                    } else {
+                        var msg = "已重绑 \(report.sessions) 条会话：复制 \(report.copiedFiles) 个历史文件"
+                        msg += report.skippedFiles > 0 ? "、跳过 \(report.skippedFiles) 个已存在且一致的文件。" : "。"
+                        msg += "\n索引已指向「\(new)」，历史目录 = \(report.destinationKey)。"
+                        msg += "\n源目录保留未删，确认无误后可自行清理。"
+                        msg += wasRunning ? "\nWorkBuddy 正在重启。" : "\nWorkBuddy 未在运行，下次启动即生效。"
+                        done.addInfo(msg)
+                    }
+                    done.addButton("好")
+                    _ = done.present()
+                }
+            }
+        }
+    }
+
+    /// 路径输入框（工作区目录用，去空白；空串视为取消）
+    private func promptWorkspacePath(title: String, info: String, prefill: String) -> String? {
+        let dialog = InputDialog(title: title, info: info, linkText: "",
+                                 linkURL: URL(string: "about:blank")!, prefill: prefill,
+                                 icon: makeWbBrandIcon())
+        guard let text = dialog.present() else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }

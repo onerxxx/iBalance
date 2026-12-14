@@ -2301,11 +2301,31 @@ final class BalancePanelView: NSView {
                         guard let self, let item, item.window != nil, let card = cardRef,
                               card.window != nil else { return }
                         if showing {
-                            self.showSubAccountTip(nickname: item.nickname,
-                                                   value: item.valueText,
-                                                   tokenInvalid: item.tokenInvalid, anchorCard: card)
+                            // WB：子账号 hover = 积分包明细（与当前账号同一套浮窗）
+                            if style.platformID == "wb" {
+                                self.showWbCreditTip(uid: sub.uid, nickname: item.nickname,
+                                                     statusNote: item.tokenInvalid ? "待重登" : nil,
+                                                     anchorCard: card)
+                            } else {
+                                self.showSubAccountTip(nickname: item.nickname,
+                                                       value: item.valueText,
+                                                       tokenInvalid: item.tokenInvalid, anchorCard: card)
+                            }
                         } else {
-                            self.dismissSubAccountTip()
+                            // 离开子账号 chip 但**仍停在卡内** → 回落到「当前账号」的积分明细
+                            // （用户 2026-12-14：离开子按钮时不该直接收窗）。同样走 0.3s 暂留，
+                            // 与 chip→chip 之间的切换共用同一个 work，后者会取消前者，不闪。
+                            let stillInCard = (card as? HoverCard)?.isPointerInsideNow ?? false
+                            if style.platformID == "wb", stillInCard {
+                                self.scheduleChipTip { [weak self, weak cardRef] in
+                                    guard let self, let card = cardRef, card.window != nil else { return }
+                                    self.showWbCreditTip(uid: ac.uid, nickname: ac.nickname,
+                                                         statusNote: ac.tokenInvalid ? "待重登" : nil,
+                                                         anchorCard: card)
+                                }
+                            } else {
+                                self.dismissSubAccountTip()
+                            }
                         }
                     }
                     // chip hover 时当前账号积分/数值让位系统灰（含 coin 前缀图标）,离开按
@@ -2682,10 +2702,34 @@ final class BalancePanelView: NSView {
                             guard let card = cardRef, card.window != nil else { return }
                             self.scheduleChipTip { [weak self, weak cardRef, weak valueView, tipBox] in
                                 guard let self, let card = cardRef, card.window != nil else { return }
-                                self.showSubAccountTip(nickname: tipBox.nickname,
-                                                       value: valueView?.currentText ?? "—",
-                                                       checkin: tipBox.checkin,
-                                                       anchorCard: card)
+                                // WB：当前账号 chip hover = 积分包明细（与子账号同一套浮窗）
+                                if style.platformID == "wb" {
+                                    self.showWbCreditTip(uid: ac.uid, nickname: tipBox.nickname,
+                                                         statusNote: ac.tokenInvalid ? "待重登" : nil,
+                                                         anchorCard: card)
+                                } else {
+                                    self.showSubAccountTip(nickname: tipBox.nickname,
+                                                           value: valueView?.currentText ?? "—",
+                                                           checkin: tipBox.checkin,
+                                                           anchorCard: card)
+                                }
+                            }
+                        } else {
+                            self.cancelChipTip()
+                            self.dismissSubAccountTip()
+                        }
+                    }
+                }
+                // WB：整卡 hover（0.3s 驻留，快速掠过不弹）→ 积分包明细浮窗，与子账号 chip 共用同一个窗
+                if isAgentCard, style.platformID == "wb" {
+                    hc.onHoverTip = { [weak self, weak cardRef] showing in
+                        guard let self, let card = cardRef, card.window != nil else { return }
+                        if showing {
+                            self.scheduleChipTip { [weak self, weak cardRef] in
+                                guard let self, let card = cardRef, card.window != nil else { return }
+                                self.showWbCreditTip(uid: ac.uid, nickname: ac.nickname,
+                                                     statusNote: ac.tokenInvalid ? "待重登" : nil,
+                                                     anchorCard: card)
                             }
                         } else {
                             self.cancelChipTip()
@@ -2856,7 +2900,12 @@ final class BalancePanelView: NSView {
             // 副标题右侧 meta：Agent 卡 = 最近 10 次会话均速「x tok/s」（无会话数据隐藏）；
             // API 卡 = 箭头附件 + 24h 变化量（dayDeltaText 恒有值，2026-09-13 用户指定不隐藏）；
             // 子账号数随重建走（账号增减触发 uid 变化重建），apply 不更新
-            if let lbl = e.metaChangeLabel {
+            // ⚠️ 账号条占着副标题右侧同一格时**整段跳过**（不改文本、不碰 isHidden）：
+            // 显隐只由「换入」与「离场落藏」两个动画回调控制**容器**（metaStack），
+            // 这里若写 label 级 isHidden，离开 hover 时没人复位 → 速度/24h 文本不回来。
+            // 旧代码无条件置 false 则是反方向：hover 中途刷新会把 meta 叠在子账号 chip 上
+            //（2026-12-14「子账号按钮偶尔出现重叠字符」的根因）。
+            if e.subAccountsStrip?.isHidden != false, let lbl = e.metaChangeLabel {
                 // 兜底走 PanelFont（label 经 registerFont，font 恒非 nil；此处只防 SG 档翻转后取到旧字体）
                 let font = lbl.font ?? uiFont(size: Palette.cardSubFontSize)
                 if let text = ac.speedText {
@@ -2901,6 +2950,8 @@ final class BalancePanelView: NSView {
 
     /// 显示中的账号气泡窗（hover 移开/面板关闭/卡片重建即收）
     private var subAccountTipWindow: NSWindow?
+    /// WB「积分包明细」浮窗（当前账号 chip / 子账号 chip 共用；与昵称气泡互斥显示）
+    private var wbCreditTipWindow: NSWindow?
     /// 当前账号积分 chip 的气泡挂起任务（0.3s 防扫过，与子账号 tip 同手感）
     private var chipTipWork: DispatchWorkItem?
 
@@ -3170,7 +3221,8 @@ final class BalancePanelView: NSView {
         win.contentView = container
         // 箭头顶点对准卡片侧边中点（贴边 2pt,与原 popover 锚点口径一致）
         let cardRect = anchorWindow.convertToScreen(anchorCard.convert(anchorCard.bounds, to: nil))
-        let originX = edge == .maxX ? cardRect.maxX - 2 : cardRect.minX + 2 - totalW
+        // 气泡离面板再远 2pt（2026-12-14 用户：所有浮窗与主面板间距 +2）
+        let originX = edge == .maxX ? cardRect.maxX : cardRect.minX - totalW
         win.setFrameOrigin(NSPoint(x: originX, y: cardRect.midY - h / 2))
         subAccountTipWindow?.orderOut(nil)   // 换卡重新锚定
         subAccountTipWindow = win
@@ -3182,6 +3234,79 @@ final class BalancePanelView: NSView {
         cancelChipTip()
         subAccountTipWindow?.orderOut(nil)
         subAccountTipWindow = nil
+        wbCreditTipWindow?.orderOut(nil)
+        wbCreditTipWindow = nil
+    }
+
+    // MARK: - WB 积分包明细浮窗
+
+    /// WB 卡片 hover 的「积分包明细」：**当前账号与子账号同一套**，位置/箭头/玻璃/圆角
+    /// 全部复用子账号气泡（`showSubAccountTip`）那套 —— 箭头贴卡片侧缘、右侧空间不足翻左缘。
+    /// 内容 = `WbCreditTipView`（数据取自 `WorkBuddyService.creditPackages(uid:)` 的缓存，
+    /// 该缓存由每轮余额查询顺手聚合，hover 不发请求）。
+    /// `statusNote`：账号级状态（如「待重登」），nil = 正常。
+    func showWbCreditTip(uid: String, nickname: String, statusNote: String?, anchorCard: NSView) {
+        guard let anchorWindow = anchorCard.window else { return }
+        let appearance = Palette.panelAppearance(lightTheme: lightThemeEnabled) ?? NSApp.effectiveAppearance
+        let tip = WbCreditTipView(packages: WorkBuddyService.creditPackages(uid: uid),
+                                  nickname: nickname, statusNote: statusNote,
+                                  dark: appearance.isDark)
+        let bodySize = tip.preferredSize
+        let arrowLen = SubAccountTipBubbleView.arrowLength
+        let totalW = bodySize.width + arrowLen
+        // 气泡高 = max(卡片高, 内容高)：内容可能比卡高，取大的避免裁切
+        let h = max(anchorCard.frame.height, bodySize.height)
+        var edge: NSRectEdge = .maxX
+        if let visible = anchorWindow.screen?.visibleFrame,
+           visible.maxX - anchorWindow.frame.maxX < totalW + 16 {
+            edge = .minX
+        }
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: totalW, height: h))
+        let glass = TintedVisualEffectView(frame: container.bounds)
+        glass.autoresizingMask = [.width, .height]
+        glass.material = .menu
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.isEmphasized = false
+        let colors = Palette.containerColors(background: panelBackgroundColor)
+        glass.tintColor = colors.top
+        glass.tintBottomColor = colors.top
+        let shape = SubAccountTipBubbleView.tipShapePath(bounds: container.bounds, edge: edge)
+        let maskImage = NSImage(size: container.frame.size)
+        maskImage.lockFocus()
+        NSColor.white.setFill()
+        shape.fill()
+        maskImage.unlockFocus()
+        let maskLayer = CALayer()
+        maskLayer.frame = CGRect(origin: .zero, size: container.frame.size)
+        maskLayer.contents = maskImage
+        glass.wantsLayer = true
+        glass.layer?.masksToBounds = true
+        glass.layer?.mask = maskLayer
+        container.addSubview(glass)
+        // 内容贴本体左缘（.maxX 时本体右移一个箭头长），垂直居中
+        tip.frame.origin = NSPoint(x: edge == .maxX ? arrowLen : 0,
+                                   y: max(0, (h - bodySize.height) / 2))
+        container.addSubview(tip)
+
+        let win = NSWindow(contentRect: container.frame, styleMask: .borderless,
+                           backing: .buffered, defer: false)
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.ignoresMouseEvents = true
+        win.level = NSWindow.Level(rawValue: anchorWindow.level.rawValue + 1)
+        win.collectionBehavior = [.transient, .ignoresCycle]
+        win.appearance = Palette.panelAppearance(lightTheme: lightThemeEnabled)
+        win.contentView = container
+        let cardRect = anchorWindow.convertToScreen(anchorCard.convert(anchorCard.bounds, to: nil))
+        // 气泡离面板再远 2pt（2026-12-14 用户：所有浮窗与主面板间距 +2）
+        let originX = edge == .maxX ? cardRect.maxX : cardRect.minX - totalW
+        win.setFrameOrigin(NSPoint(x: originX, y: cardRect.midY - h / 2))
+        subAccountTipWindow?.orderOut(nil)   // 与昵称气泡互斥
+        subAccountTipWindow = nil
+        wbCreditTipWindow?.orderOut(nil)
+        wbCreditTipWindow = win
+        win.orderFrontRegardless()
     }
 
     /// 气泡轮廓（圆角矩形+一侧三角箭头，圆角 = Palette.cardCornerRadius 与卡片统一）。

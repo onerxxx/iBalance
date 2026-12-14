@@ -715,6 +715,10 @@ enum UDKey {
     static func wbCheckinDate(_ uid: String) -> String { "wb_checkin_date_\(uid)" }
     static func wbCheckinStreak(_ uid: String) -> String { "wb_checkin_streak_\(uid)" }
     static func wbCheckinReward(_ uid: String) -> String { "wb_checkin_reward_\(uid)" }
+    /// 该 WB 账号凭据已永久失效（refresh token 被服务端撤销/轮换掉），需要重新登录后再导入。
+    /// 置位后刷新循环跳过它、且不把它计入「刷新失败」——否则面板会永久显示 WorkBuddy 失败。
+    /// 清除时机：重新导入（`importWbFromAuthFile`）或该号重新成为当前账号并拿到新票。
+    static func wbNeedsLogin(_ uid: String) -> String { "wb_needs_login_\(uid)" }
     /// claim 失败标记（Bool）
     static func wbCheckinFailed(_ uid: String) -> String { "wb_checkin_failed_\(uid)" }
     static func wbCheckinFailDate(_ uid: String) -> String { "wb_checkin_failed_date_\(uid)" }

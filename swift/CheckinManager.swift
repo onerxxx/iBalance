@@ -54,9 +54,31 @@ extension AppDelegate {
     /// 把当前登录账号补进 config 并落盘（原 `wbCheckinAccounts` 的副作用，挪出只读路径）。
     /// 目的不变：主账号不在 config 时持久化（含 refreshToken/expiresAt），
     /// 下次主账号切换后原账号仍可续期签到。只在刷新流程调用一次。
+    /// ⚠️ 已有同 uid 记录时**同时更新凭据**：客户端会周期换票（refresh token 是轮换制），
+    /// 不跟着更新，等离开这个号时手里的副本就是死的（2026-12-14 实测 revoked / 401）。
+    /// 只在真的变化时落盘 —— 换票约 28 天一次，不会变成高频写。
     func persistCurrentWbAccountIfNeeded() {
-        guard let auth = WorkBuddyService.authInfo(),
-              !config.workbuddyAccounts.contains(where: { $0.uid == auth.uid }) else { return }
+        guard let auth = WorkBuddyService.authInfo() else { return }
+        if let idx = config.workbuddyAccounts.firstIndex(where: { $0.uid == auth.uid }) {
+            var cur = config.workbuddyAccounts[idx]
+            let changed = cur.token != auth.token
+                || (!auth.refreshToken.isEmpty && cur.refreshToken != auth.refreshToken)
+                || abs(cur.expiresAt - auth.expiresAt) > 1
+                || cur.nickname != auth.nickname
+                || cur.domain != auth.domain
+            guard changed else { return }
+            cur.token = auth.token
+            if !auth.refreshToken.isEmpty { cur.refreshToken = auth.refreshToken }
+            cur.expiresAt = auth.expiresAt
+            cur.nickname = auth.nickname
+            cur.domain = auth.domain
+            config.workbuddyAccounts[idx] = cur
+            ConfigStore.save(config)
+            // 当前账号拿到新票 ⇒ 之前记的「凭据失效待重登」自然作废
+            UserDefaults.standard.removeObject(forKey: UDKey.wbNeedsLogin(auth.uid))
+            Logger.log(.refresh, "[wb] 当前账号凭据已更新 uid=\(auth.uid.prefix(8)) exp=\(Int(auth.expiresAt))")
+            return
+        }
         config.workbuddyAccounts.append(WBAccount(token: auth.token, uid: auth.uid, domain: auth.domain,
                                                   nickname: auth.nickname, refreshToken: auth.refreshToken,
                                                   expiresAt: auth.expiresAt))

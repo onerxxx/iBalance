@@ -229,6 +229,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 从而原生支持复制/粘贴/剪切/全选 + 右键菜单。
         setupMainMenu()
 
+        // 会话归属守护：两条自动触发点。
+        // ① WorkBuddy 退出后 1s —— 这时才能安全写 workbuddy.db；
+        // ② 本 App 启动 6s 后（若客户端没在跑）—— 覆盖「上次退出时没修完」的情况。
+        // 目的：让「当前登录账号 == 全部本地会话 owner」这条不变量持续成立，而不是只在切号那一刻。
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(onWorkBuddyTerminated(_:)),
+            name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6) {
+            WbOwnershipGuard.reconcileIfSafe(reason: "launch")
+        }
+
         // 布局自动测试：启动后自动弹出面板 → pin 成浮窗 → 拖高窗口 → 折叠/展开各区块，
         // 每步把层级高度打点到 /tmp/iBalance_layout.log（诊断 pin 态余额卡片被拉伸问题；
         // 平时不开启无副作用）
@@ -350,6 +361,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let apiKeyMenuItem = NSMenuItem(title: "Key / 额度设置…", action: #selector(onSetApiKey), keyEquivalent: "")
         apiKeyMenuItem.target = self
         menu.addItem(apiKeyMenuItem)
+
+        // WorkBuddy 会话维护：工作区目录改名/移动后重绑会话历史（对齐 cockpit 同名功能）
+        let rebindMenuItem = NSMenuItem(title: "重绑 WorkBuddy 工作区…", action: #selector(onRebindWbWorkspace), keyEquivalent: "")
+        rebindMenuItem.target = self
+        menu.addItem(rebindMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -1193,6 +1209,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 snap.inMenuBar = isMenuBarVisible(id: MenuBarPrefix.wb + ac.uid, isCurrent: isCurrent)
             }
+            // 凭据被服务端撤销、还没重登的号：悬浮气泡 ID 后挂黄色徽章（与 ZCode 的 tokenInvalid 同款语义）
+            snap.tokenInvalid = UserDefaults.standard.bool(forKey: UDKey.wbNeedsLogin(ac.uid))
             snap.checkinDone = UserDefaults.standard.string(forKey: UDKey.wbCheckinDate(ac.uid)) == today
             // 签到已关闭的平台不显示失败角标（当日失败标记仍保留，重新开启后可见）
             snap.checkinFailed = config.workbuddyAutoCheckin
@@ -3168,8 +3186,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    func refreshOneWorkBuddy(_ cfg: AppConfig, seq: Int64) async {
-        let t0 = Date()
+    /// 检测「在 WorkBuddy 客户端的账号菜单里切号」或「客户端自动回落到另一个号」：
+    /// 这类切号只换 auth、不搬 `sessions.user_id` ⇒ 新号的列表里看不到对话。
+    /// - 客户端**没在跑**：直接补齐归属（`WbOwnershipGuard`，不打扰用户）
+    /// - 客户端在跑：动库不安全，提醒一次；它退出后由退出监听自动补齐
+    private func detectOutOfBandWbSwitch(seq: Int64) {
+        guard let auth = WorkBuddyService.authInfo() else { return }
+        let foreign = WbShareSync.countAliveForeign(uid: auth.uid)
+        guard foreign > 0 else { return }
+        if ProcessUtil.mainPids(bundleId: WorkBuddyService.bundleIdentifier).isEmpty {
+            DispatchQueue.global(qos: .utility).async {
+                WbOwnershipGuard.reconcileIfSafe(reason: "refresh")
+            }
+            return
+        }
+        guard WorkBuddyService.shouldWarnOutOfBandSwitch(uid: auth.uid) else { return }
+        Logger.log(.refresh, "[\(seq)] WB: 会话归属与当前账号不一致 当前=\(auth.uid.prefix(8)) 其他号=\(foreign) 条（客户端在跑，退出后自动补齐）")
+        notify("WorkBuddy 账号被客户端切过",
+               "当前登录「\(auth.nickname)」，但有 \(foreign) 条对话仍归属其他账号，列表里看不到。WorkBuddy 退出后 iBalance 会自动补齐归属；想立刻生效就在 iBalance 里切一次号。")
+    }
+
+    /// WorkBuddy 退出：等 1s 让它把 WAL 落完，再补齐会话归属（客户端此时不在，写库安全）。
+    /// 这是「在客户端里切了号、对话没跟过来」的**自动修复**入口 —— 不杀进程、不打断使用。
+    @objc private func onWorkBuddyTerminated(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == WorkBuddyService.bundleIdentifier else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+            WbOwnershipGuard.reconcileIfSafe(reason: "wb-quit")
+        }
+    }
+
+    func refreshOneWorkBuddy(_ cfg: AppConfig, seq: Int64) async {        let t0 = Date()
         guard cfg.workbuddyEnabled else {
             Logger.log(.refresh, "[\(seq)] WorkBuddy: disabled, skipped")
             if ownsRefresh(seq) { failedServices.remove("WorkBuddy") }
@@ -3179,6 +3226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 顺手把主账号补进 config 并落盘（钥匙串 + config）——写操作只在刷新流程做，
         // 不进 wbCheckinAccounts()（那个跑在菜单栏渲染 / 面板快照的高频只读路径上）
         persistCurrentWbAccountIfNeeded()
+        detectOutOfBandWbSwitch(seq: seq)
         var wbFailed = false
         let mainStart = Date()
         let mainWb: (remain: Double, total: Double)? = await Logger.measure("[\(seq)] WB.main.fetchSummary") {
@@ -3224,6 +3272,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             if ac.uid == WorkBuddyService.authInfo()?.uid { continue } // 主账号已查
             let acctag = "[\(seq)] WB.sub[\(i)/\(accounts.count)] uid=\(ac.uid)"
+            // 凭据已被服务端撤销、还没重新登录过的账号：跳过并保持「不计失败」。
+            // 恢复路径：① 每小时向 cockpit 账号库要一次（它可能拿到了更新的票）；
+            //          ② 在 WorkBuddy 里重新登录该号（它成当前账号 → persistCurrentWbAccountIfNeeded
+            //             连同新票一起落盘并清标记）；③ 重新导入。
+            if UserDefaults.standard.bool(forKey: UDKey.wbNeedsLogin(ac.uid)) {
+                let checkedKey = UDKey.wbNeedsLogin(ac.uid) + "_checked"
+                let lastCheck = UserDefaults.standard.double(forKey: checkedKey)
+                if Date().timeIntervalSince1970 - lastCheck > 3600,
+                   let adopted = await WorkBuddyService.adoptFromCockpit(ac) {
+                    UserDefaults.standard.removeObject(forKey: UDKey.wbNeedsLogin(ac.uid))
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: checkedKey)
+                    if let idx = config.workbuddyAccounts.firstIndex(where: { $0.uid == ac.uid }) {
+                        config.workbuddyAccounts[idx] = adopted
+                        ConfigStore.save(config)
+                    }
+                    Logger.log(.refresh, "\(acctag): cockpit 兜底成功，已恢复凭据（下一轮按正常路径查询）")
+                    continue
+                }
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: checkedKey)
+                Logger.log(.refresh, "\(acctag): 凭据失效待重登，跳过（不计失败）")
+                continue
+            }
             let refreshed = await Logger.measure("\(acctag).refreshToken") {
                 await WorkBuddyService.refreshTokenIfNeeded(account: ac)
             }
@@ -3236,21 +3306,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             let fetchTag = "\(acctag).fetchSummary"
             let ft0 = Date()
-            if let r = await Logger.measure(fetchTag, {
-                await WorkBuddyService.fetchSummaryForAccount(token: refreshed.token, uid: refreshed.uid, domain: refreshed.domain)
-            }) {
+            var used = refreshed
+            var renewFailure: String?
+            var fetched = await Logger.measure(fetchTag, {
+                await WorkBuddyService.fetchSummaryForAccountDetailed(token: used.token, uid: used.uid, domain: used.domain)
+            })
+            // 401 = 会话被服务端吊销（JWT exp 还看着有效，比如在别处登出/换号）：强制续期一次再查。
+            // 这是「凭据不正常」的另一半：只按 expiresAt 判活会一直拿死 token 打满 401。
+            if fetched.status == 401 {
+                let (renewed, renewErr) = await WorkBuddyService.refreshToken(used, margin: .infinity)
+                if let renewed, renewed.token != used.token {
+                    Logger.log(.refresh, "\(acctag): 401 → 续期后重试")
+                    used = renewed
+                    if let idx = config.workbuddyAccounts.firstIndex(where: { $0.uid == used.uid }) {
+                        config.workbuddyAccounts[idx] = renewed
+                        ConfigStore.save(config)
+                    }
+                    fetched = await Logger.measure(fetchTag + ".retry", {
+                        await WorkBuddyService.fetchSummaryForAccountDetailed(token: used.token, uid: used.uid, domain: used.domain)
+                    })
+                } else {
+                    renewFailure = renewErr ?? "未知原因"
+                    Logger.log(.refresh, "\(acctag): 401 且续期失败（\(renewFailure!)）")
+                }
+            }
+            // 兜底：自己续不了 → 试 cockpit 账号库里同一 uid 的票（内部会验活）
+            if fetched.status == 401, let adopted = await WorkBuddyService.adoptFromCockpit(used) {
+                used = adopted
+                if let idx = config.workbuddyAccounts.firstIndex(where: { $0.uid == used.uid }) {
+                    config.workbuddyAccounts[idx] = adopted
+                    ConfigStore.save(config)
+                }
+                fetched = await Logger.measure(fetchTag + ".cockpit", {
+                    await WorkBuddyService.fetchSummaryForAccountDetailed(token: used.token, uid: used.uid, domain: used.domain)
+                })
+            }
+            if let r = fetched.summary {
                 guard ownsRefresh(seq) else {
                     Logger.log(.refresh, "\(acctag): not owner after fetch, skip writeback")
                     return
                 }
-                cacheWbAccounts[refreshed.uid] = r
-                UsageStore.observe(platform: "wb", uid: refreshed.uid, value: r.remain, increasing: false)
-                updatePulsingForWb(uid: refreshed.uid, remain: r.remain, total: r.total)
+                UserDefaults.standard.removeObject(forKey: UDKey.wbNeedsLogin(used.uid))
+                cacheWbAccounts[used.uid] = r
+                UsageStore.observe(platform: "wb", uid: used.uid, value: r.remain, increasing: false)
+                updatePulsingForWb(uid: used.uid, remain: r.remain, total: r.total)
                 Logger.log(.refresh, "\(acctag): OK remain=\(r.remain) total=\(r.total) (\(Int(Date().timeIntervalSince(ft0)*1000))ms)")
                 updateTitle(tag: "wb-sub-\(i)-\(seq)")
             } else if ownsRefresh(seq) {
-                wbFailed = true  // 该号 token 刷新或查询失败
-                Logger.log(.refresh, "\(acctag): fetchSummaryForAccount returned nil (FAILED)")
+                // refresh token 被服务端撤销/轮换掉 = 永久失效，重试无意义：
+                // 记「待重登」并**不计入本轮失败**，否则面板会永久显示 WorkBuddy 刷新失败。
+                if let reason = renewFailure,
+                   reason.contains("invalid_grant") || reason.contains("revoked")
+                    || reason.contains("Offline user session") || reason.contains("12153") {
+                    UserDefaults.standard.set(true, forKey: UDKey.wbNeedsLogin(used.uid))
+                    Logger.log(.refresh, "\(acctag): 凭据永久失效，标记待重登（在 WorkBuddy 重新登录该账号后重新导入）")
+                } else {
+                    wbFailed = true  // 该号 token 刷新或查询失败（网络/临时问题）
+                }
+                Logger.log(.refresh, "\(acctag): fetchSummaryForAccount returned nil (FAILED, HTTP \(fetched.status))")
             }
         }
         guard ownsRefresh(seq) else {

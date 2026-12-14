@@ -3,17 +3,21 @@
 // 本文件速查：
 //   WBEncryptedField           auth 文件字段：明文直取 / `$wbEncrypted` 包裹自动解密
 //   WBAtRestCrypto.open(…)     解开 envelope（sym-v1 / field 级）
+//   WBAtRestCrypto.seal(…)     封一个字段回 `{"$wbEncrypted":1,"envelope":…}`（写 auth 用）
 //   WBAtRestCrypto.warmUp()    启动时后台预热静态钥（避免首次读 auth 文件时同步等 native）
 //   WBAtRestCrypto.invalidateKey()  换号 / 密钥轮换后清缓存重取
 //   private loadSecretKeyBase64()   探针：native loggerGet() → {"version":1,"atRestSecretKey":…}
-//   private keyId(of:)              keyId = SHA256(key).hex[:16]（与 envelope.keyId 校验）
+//   private keyId(of:)              keyId = SHA256(SHA256(secret)).hex[:16]（与 envelope.keyId 校验）
 //   private aad(…)                  认证附加数据（WB-AAD\0 | 01 | 格式 | 方案 | suite | keyId | …）
 //
-// 口径来源（2026-09-22 逆向 WorkBuddy 5.6.2）：
+// 口径来源（2026-09-22 逆向 WorkBuddy 5.6.2，2026-12-14 用 cockpit 1.6.0 交叉验证并补 seal）：
 //   key    = SHA256(atRestSecretKey 的 UTF-8 字节) —— 注意哈希的是 base64 字符串本身，不是解码后的字节
 //   明文   = AES-256-GCM(key).decrypt(nonce, ciphertext‖authTag, AAD)
 //   静态钥由 WorkBuddy 定制 Electron 的 native 绑定提供，**不在磁盘上**（二进制里也搜不到明文），
 //   只能运行时向它要；故本文件用纯 Node 模式跑一次 WorkBuddy 自带的 Electron 取回 payload。
+//   envelope = base64({"suite":1,"keyId","nonce","authTag","ciphertext"})，三段各自 base64；
+//   2026-12-14 实测对本机 5.13 的 `~/.workbuddy/auth/workbuddy-desktop.info` 解封往返一致。
+
 
 import AppKit
 import CryptoKit
@@ -111,6 +115,28 @@ enum WBAtRestCrypto {
     }
 
     // MARK: - 派生
+
+    /// 封一个字段：返回 `{"$wbEncrypted":1,"envelope":"…"}`；密钥不可用返回 nil。
+    /// 与 `open` 同一把钥、同一份 AAD、同一套 envelope 结构（suite 恒 1、nonce 12B、tag 16B）。
+    /// 客户端读 auth 时不关心字段是密文还是明文（两种都认），但**5.13 起整份文件都是密文**，
+    /// 混写明文会让它的模型对不上，所以「文件原本加密 ⇒ 我们写进去的字段也加密」。
+    static func seal(_ plaintext: String) -> [String: Any]? {
+        guard let (key, keyId) = currentKey() else { return nil }
+        var rng = SystemRandomNumberGenerator()
+        let nonceBytes = Data((0..<12).map { _ in UInt8.random(in: 0...255, using: &rng) })
+        guard let nonce = try? AES.GCM.Nonce(data: nonceBytes),
+              let sealed = try? AES.GCM.seal(Data(plaintext.utf8), using: key, nonce: nonce,
+                                             authenticating: aad(suite: 1, keyId: keyId)) else { return nil }
+        let envelope: [String: Any] = [
+            "suite": 1,
+            "keyId": keyId,
+            "nonce": nonceBytes.base64EncodedString(),
+            "authTag": sealed.tag.base64EncodedString(),
+            "ciphertext": sealed.ciphertext.base64EncodedString(),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { return nil }
+        return ["$wbEncrypted": 1, "envelope": data.base64EncodedString()]
+    }
 
     private static func currentKey() -> (key: SymmetricKey, keyId: String)? {
         lock.lock()
